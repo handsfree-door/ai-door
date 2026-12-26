@@ -25,12 +25,22 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT / "vision"))  # 채원 님 object_association.py 불러오기
 SAVE_DIR = PROJECT_ROOT / "data" / "vision" / "raw" / "_live"  # --save 하면 여기에 CSV 저장
 BASE_ITEMS = {1: "bicycle", 28: "suitcase"}  # 기본 YOLO가 원래 아는 물품 → 사람 찾을 때 같이 찾음 (물품 모델에서는 안 씀)
+VEHICLES = {2: "car", 5: "bus", 7: "truck"}  # 자동차를 유모차로 잘못 잡은 것 지우는 데만 씀
+LABEL_ALIAS = {"box": "cardboard"}  # 새 물품 모델의 이름 → controller.py에서 쓰는 이름
+ITEM_CONF = {"wheelchair": 0.3, "stroller": 0.75, "cardboard": 0.5}  # 물품별 최소 신뢰도 (12/26 영상 테스트로 정함)
 CSV_COLUMNS = ["timestamp", "elapsed_sec", "frame_id", "track_id", "class",
                "center_x", "center_y", "width", "height", "confidence", "frame_w", "frame_h", "items"]
 
 
+def iou(a, b):
+    w = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    h = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    area = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - w * h
+    return w * h / area if area > 0 else 0.0
+
+
 class ItemDetector:
-    # 물품 모델(유모차·휠체어·캐리어·자전거 / 택배상자)을 돌려서 사람마다 확인된 물품을 붙여줌
+    # 물품 모델(유모차·휠체어·택배상자)을 돌려서 사람마다 확인된 물품을 붙여줌
     # 연결 방식은 채원 님 vision/object_association.py 그대로 사용
 
     def __init__(self, model_paths, imgsz, conf, every, window, hits):
@@ -42,6 +52,7 @@ class ItemDetector:
             labels = {}
             for idx, name in model.names.items():
                 label = str(name).split("-", 1)[-1].lower()  # "3-stroller" → "stroller"
+                label = LABEL_ALIAS.get(label, label)
                 if label in ITEM_LABELS and label not in BASE_ITEMS.values():  # 캐리어·자전거는 기본 YOLO 담당
                     labels[idx] = label
             print(f"물품 모델: {path} → {sorted(labels.values())}")
@@ -50,22 +61,27 @@ class ItemDetector:
         self.history = defaultdict(lambda: deque(maxlen=window))  # (사람 ID, 물품) → 최근 연결 여부
         self.count = 0
 
-    def run(self, frame, people_boxes, base_found=()):
+    def run(self, frame, people_boxes, base_found=(), vehicles=()):
         # people_boxes: [{"track_id": 1, "bbox_xyxy": [x1, y1, x2, y2]}, ...]
+        # vehicles: [(신뢰도, (x1, y1, x2, y2)), ...] 기본 YOLO가 찾은 자동차
         # 반환: {사람 ID: {확인된 물품 이름들}}  (이번 프레임에 물품 모델을 안 돌렸으면 빈 dict)
         self.count += 1
         if (self.count - 1) % self.every != 0:
             return {}
         found = list(base_found)  # 기본 YOLO가 찾은 캐리어·자전거
         for model, labels, name in self.models:
-            result = model.predict(frame, imgsz=self.imgsz, conf=self.conf, verbose=False)[0]
+            min_conf = min((ITEM_CONF.get(label, self.conf) for label in labels.values()), default=self.conf)
+            result = model.predict(frame, imgsz=self.imgsz, conf=min_conf, iou=0.45, verbose=False)[0]
             if result.boxes is None:
                 continue
             for box in result.boxes:
-                idx = int(box.cls.item())
-                if idx in labels:
-                    found.append(self.Detection(labels[idx], float(box.conf.item()),
-                                                tuple(map(float, box.xyxy[0].tolist())), name))
+                label = labels.get(int(box.cls.item()))
+                conf, xyxy = float(box.conf.item()), tuple(map(float, box.xyxy[0].tolist()))
+                if label is None or conf < ITEM_CONF.get(label, self.conf):
+                    continue
+                if any(v_conf > conf and iou(xyxy, v_box) > 0.5 for v_conf, v_box in vehicles):
+                    continue  # 자동차를 물품으로 잘못 잡은 것
+                found.append(self.Detection(label, conf, xyxy, name))
         matched, _ = self.match_objects(people_boxes, found)
         confirmed = {}
         for person in people_boxes:
@@ -100,10 +116,10 @@ def main():
     parser.add_argument("--duration", type=float, help="몇 초 뒤 자동 종료 (없으면 Ctrl+C로 종료)")
     parser.add_argument("--items", action="store_true", help="물품 탐지 켜기 (유모차·휠체어·캐리어·자전거·택배상자)")
     parser.add_argument("--item-models", nargs="+",
-                        default=["models/stroller_best.pt"],  # 택배상자 모델은 오탐이 많아 보류 (쓰려면 --item-models로 직접 추가)
+                        default=["models/item_best.pt"],  # 유모차·휠체어·택배상자를 한 번에 찾는 모델
                         help="물품 모델 파일들 (파이에서는 NCNN 변환한 폴더)")
     parser.add_argument("--item-imgsz", type=int, default=480, help="물품 모델 입력 크기")
-    parser.add_argument("--item-conf", type=float, default=0.5, help="물품 탐지 최소 신뢰도")
+    parser.add_argument("--item-conf", type=float, default=0.5, help="물품 탐지 최소 신뢰도 (ITEM_CONF에 없는 캐리어·자전거에 적용)")
     parser.add_argument("--object-every", type=int, default=3, help="물품 모델을 N프레임마다 한 번 돌림 (속도 절약)")
     parser.add_argument("--confirm-hits", type=int, default=2, help="최근 --window번 중 몇 번 연결돼야 확인으로 볼지")
     parser.add_argument("--window", type=int, default=4)
@@ -135,7 +151,7 @@ def main():
 
     def track(frame):
         return model.track(frame, persist=True, tracker="bytetrack.yaml",
-                           classes=[0] + (list(BASE_ITEMS) if items else []), imgsz=args.imgsz, verbose=False)[0]
+                           classes=[0] + ([*BASE_ITEMS, *VEHICLES] if items else []), imgsz=args.imgsz, verbose=False)[0]
 
     print("모델 준비 중...")
     ok, frame = cap.read()
@@ -164,12 +180,15 @@ def main():
             # 이번 프레임에 보인 사람들
             found = []  # (ID, cx, cy, bw, bh, conf)
             base_found = []  # 기본 YOLO가 찾은 캐리어·자전거
+            vehicles = []  # 기본 YOLO가 찾은 자동차 (신뢰도, 박스)
             boxes = result.boxes
             if boxes is not None and boxes.id is not None:
                 for (cx, cy, bw, bh), tid, conf, cls in zip(boxes.xywh.tolist(), boxes.id.int().tolist(),
                                                             boxes.conf.tolist(), boxes.cls.int().tolist()):
                     if cls == 0:
                         found.append((tid, cx, cy, bw, bh, conf))
+                    elif cls in VEHICLES:
+                        vehicles.append((conf, (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2)))
                     elif conf >= args.item_conf:
                         base_found.append(items.Detection(BASE_ITEMS[cls], conf,
                                                           (cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2), "yolo"))
@@ -179,7 +198,7 @@ def main():
             if items and found:
                 boxes_xyxy = [{"track_id": tid, "bbox_xyxy": [cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2]}
                               for tid, cx, cy, bw, bh, _ in found]
-                person_items = items.run(frame, boxes_xyxy, base_found)
+                person_items = items.run(frame, boxes_xyxy, base_found, vehicles)
 
             # 판단으로 넘기기 → (ID, 시각, x, h, 물품)
             people = []
